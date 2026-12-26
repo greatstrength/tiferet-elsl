@@ -1,10 +1,34 @@
-# Builds the root distribution when a GitHub Release is published.
-# The tag must be v plus compiler.__version__, as in the other framework
-# components. Assets are attached to that release. This does not publish to PyPI.
+# Builds the root distribution and deploys it.
+#
+# Alpha tags (v*a*) publish on tag push and do not run unit tests.
+# Tests and the package build check already ran on the pull request and
+# on v1.x-proto. The version is read from compiler/__init__.py as text,
+# without importing the package or installing runtime dependencies.
+# compiler/__init__.py has no silent-import guard, so this workflow does
+# not add one.
+#
+# Beta tags do not publish on the tag push. They publish only from a
+# GitHub release marked pre-release, and that path only builds and deploys.
+#
+# Other release tags publish only from a standard GitHub release that is
+# not marked pre-release, and that path only builds and deploys.
+#
+# Deploy on this branch attaches the built sdist and wheel to the GitHub
+# release. This branch does not publish to PyPI.
+#
+# A release event's default github.sha is the default-branch tip, not
+# the tag, so release jobs check out the release tag explicitly.
+# Alpha tags that later get a GitHub release are skipped on the release
+# path so they are not deployed twice.
+# An alpha tag push attaches assets only when a GitHub release already
+# exists for that tag.
 
 name: python-publish
 
 on:
+  push:
+    tags:
+      - 'v*a*'
   release:
     types: [published]
 
@@ -12,7 +36,84 @@ permissions:
   contents: write
 
 jobs:
+  publish_alpha:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
+
+      - name: Extract version
+        id: get_version
+        run: |
+          VERSION=$(python -c "
+          import re, pathlib
+          text = pathlib.Path('compiler/__init__.py').read_text()
+          print(re.search(r\"__version__\s*=\s*['\\\"](.*?)['\\\"]\" , text).group(1))
+          ")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Validate version matches release tag
+        run: |
+          TAG="${{ github.ref_name }}"
+          PACKAGE_VERSION="${{ steps.get_version.outputs.version }}"
+          if [ "$TAG" != "v$PACKAGE_VERSION" ]; then
+            echo "Error: Tag ($TAG) does not match package version ($PACKAGE_VERSION)"
+            exit 1
+          fi
+          case "$PACKAGE_VERSION" in
+            *a*) ;;
+            *)
+              echo "Error: Alpha tag push requires an alpha version (got $PACKAGE_VERSION)"
+              exit 1
+              ;;
+          esac
+
+      - name: Build
+        run: python -m build
+
+      - name: Dist names
+        run: |
+          ls -1 dist
+          sdist="dist/tiferet_elsl-${VERSION}.tar.gz"
+          if [[ ! -f "$sdist" ]]; then
+            echo "missing normalized sdist ${sdist}"
+            exit 1
+          fi
+          wheel=$(find dist -name "tiferet_elsl-${VERSION}-*.whl" -print -quit)
+          if [[ -z "$wheel" ]]; then
+            echo "missing normalized wheel tiferet_elsl-${VERSION}"
+            exit 1
+          fi
+          if find dist -name '*command-parser-edu*' | grep -q .; then
+            echo "retired distribution name present"
+            exit 1
+          fi
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            echo "No GitHub release for $TAG; built distributions were not attached."
+          fi
+
   release:
+    if: github.event_name == 'release' && !contains(github.event.release.tag_name, 'a')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -25,27 +126,49 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install
-        run: pip install -e ".[dev]" build
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
 
       - name: Extract version
         id: get_version
         run: |
-          VERSION=$(python -c "from compiler import __version__; print(__version__)")
+          VERSION=$(python -c "
+          import re, pathlib
+          text = pathlib.Path('compiler/__init__.py').read_text()
+          print(re.search(r\"__version__\s*=\s*['\\\"](.*?)['\\\"]\" , text).group(1))
+          ")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Validate version matches release tag
         run: |
-          RELEASE_TAG=${{ github.event.release.tag_name }}
-          PACKAGE_VERSION=${{ steps.get_version.outputs.version }}
+          RELEASE_TAG="${{ github.event.release.tag_name }}"
+          PACKAGE_VERSION="${{ steps.get_version.outputs.version }}"
+          PRERELEASE="${{ github.event.release.prerelease }}"
           if [ "$RELEASE_TAG" != "v$PACKAGE_VERSION" ]; then
             echo "Error: Release tag ($RELEASE_TAG) does not match package version ($PACKAGE_VERSION)"
             exit 1
           fi
-
-      - name: Test
-        run: pytest compiler -q
+          case "$PACKAGE_VERSION" in
+            *a*)
+              echo "Error: Alpha tags publish on tag push, not on a GitHub release"
+              exit 1
+              ;;
+            *b*)
+              if [ "$PRERELEASE" != "true" ]; then
+                echo "Error: Beta tags publish only from a GitHub release marked pre-release"
+                exit 1
+              fi
+              ;;
+            *)
+              if [ "$PRERELEASE" != "false" ]; then
+                echo "Error: Standard release tags publish only from a GitHub release that is not marked pre-release"
+                exit 1
+              fi
+              ;;
+          esac
 
       - name: Build
         run: python -m build
