@@ -2,9 +2,10 @@
 #
 # Alpha tags (v*a*) publish on tag push and do not run unit tests.
 # Tests and the package build check already ran on the pull request and
-# on v1.x-proto. The version is read by importing compiler.__version__,
-# which is this package's existing version check. compiler/__init__.py
-# has no silent-import guard, so this workflow does not add one.
+# on v1.x-proto. The version is read from compiler/__init__.py as text,
+# without importing the package or installing runtime dependencies.
+# compiler/__init__.py has no silent-import guard, so this workflow does
+# not add one.
 #
 # Beta tags do not publish on the tag push. They publish only from a
 # GitHub release marked pre-release, and that path only builds and deploys.
@@ -47,13 +48,19 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install
-        run: pip install -e ".[dev]" build
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
 
       - name: Extract version
         id: get_version
         run: |
-          VERSION=$(python -c "from compiler import __version__; print(__version__)")
+          VERSION=$(python -c "
+          import re, pathlib
+          text = pathlib.Path('compiler/__init__.py').read_text()
+          print(re.search(r\"__version__\s*=\s*['\\\"](.*?)['\\\"]\" , text).group(1))
+          ")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
@@ -119,13 +126,19 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install
-        run: pip install -e ".[dev]" build
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install build
 
       - name: Extract version
         id: get_version
         run: |
-          VERSION=$(python -c "from compiler import __version__; print(__version__)")
+          VERSION=$(python -c "
+          import re, pathlib
+          text = pathlib.Path('compiler/__init__.py').read_text()
+          print(re.search(r\"__version__\s*=\s*['\\\"](.*?)['\\\"]\" , text).group(1))
+          ")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
